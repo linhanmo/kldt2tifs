@@ -1,0 +1,44 @@
+# ---- Python 环境与缓存 ----
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.mypy_cache/
+.pytest_cache/
+.ipynb_checkpoints/
+.ruff_cache/
+
+# ---- 数据集（体积大，按 README 自行下载/解压）----
+EvalCrafter/
+GenVideo/
+VideoPhy/
+VidProM/
+MSVD/
+MSRVTT/
+*.zip
+
+# ---- 编码器权重（由 utils/fetch_encoders.py 下载）----
+models/checkpoints/
+
+# ---- 预处理与评测产物 ----
+results/
+*.csv.tmp
+
+# ---- 通用缓存与临时文件 ----
+.cache/
+*.lock
+*.incomplete
+*.log
+tmp*/
+
+# ---- 编辑器与操作系统 ----
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
