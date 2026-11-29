@@ -1,68 +1,59 @@
-import os
-from glob import glob
-from moviepy.editor import VideoFileClip
+import argparse
+import functools
 import multiprocessing
-import math
-import random
-
-
-def get_video_length(file_path):
-    video = VideoFileClip(file_path)
-    return video.duration
+import shutil
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+from imageio_ffmpeg import get_ffmpeg_exe
+from tqdm import tqdm
+if __package__:
+    from .dataset_layout import add_dataset_args, datasets, frame_dir, video_groups
+else:
+    from dataset_layout import add_dataset_args, datasets, frame_dir, video_groups
 
 def process_video(video_path, dataset_path):
-    video_name = video_path.split('/')[-1]
-    video_name = video_name.split('.')[:-1]
-    video_name = '.'.join(video_name)
-
-    path = video_path.split('/')[2:-1]
-    path = '/'.join(path)
-    image_path = f'{dataset_path}/frames/'+path+'/'+ video_name+'/'
-    
-    if os.path.exists(image_path):
-        print(video_name, "frames exist")
-    else:
-        print(video_name, end='\r')
-        try:
-            try:
-                frame_rate = 7
-                duration = 3
-                video_length = get_video_length(video_path)
-                if video_length <= 3:
-                    start_time = 0
-                else:
-                    start_time = 0
-                os.makedirs(os.path.dirname(image_path), exist_ok=True)
-                os.system(f"cd {image_path} | ffmpeg -loglevel quiet -ss {start_time} -t {duration} -i {video_path} -vf fps={frame_rate} {image_path}%d.jpg")
-            except Exception as e:
-                with open('error.log', 'a') as f:
-                    f.write(f"{video_name} error\n")
-                print(f"{video_name} error\n")
-        except:
-            with open('error.log', 'a') as f:
-                f.write(f"{video_name} skipped\n")
-
-import argparse
+    """返回 None 表示成功，返回字符串表示该视频无法解码被跳过。"""
+    root = Path(dataset_path)
+    video_path = Path(video_path)
+    dest = frame_dir(root, video_path)
+    if video_path.stat().st_size == 0:
+        return f"{video_path.name}: 文件为空"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=dest.parent) as tmp:
+        result = subprocess.run([get_ffmpeg_exe(), "-nostdin", "-loglevel", "error", "-i",
+                        str(video_path), "-t", "3", "-vf", "fps=7",
+                        str(Path(tmp) / "%d.jpg")], capture_output=True)
+        if result.returncode != 0:
+            detail = result.stderr.decode('utf-8', 'replace').strip().splitlines()
+            return f"{video_path.name}: {detail[-1] if detail else 'ffmpeg 解码失败'}"
+        if not any(Path(tmp).glob("*.jpg")):
+            return f"{video_path.name}: 未抽到帧"
+        if dest.exists():
+            shutil.rmtree(dest)
+        Path(tmp).rename(dest)
+    return None
 
 if __name__ == '__main__':
 
-    random.seed(42)
-
-    parser = argparse.ArgumentParser(description='Specify the dataset path.')
-    parser.add_argument('--dataset-path', type=str, default='datasets', 
-                        help='Path to the dataset directory (default: datasets)')
+    parser = argparse.ArgumentParser(description='按数据集抽取前 3 秒，每秒 7 帧')
+    add_dataset_args(parser)
+    parser.add_argument('--workers', type=int, default=4)
     args = parser.parse_args()
-    dataset_path = args.dataset_path
-
-    video_paths = glob(f"{dataset_path}/video/**", recursive=True)
-    video_paths = [vp for vp in video_paths if vp.endswith(('.mp4', '.avi', '.mov', '.mkv', '.gif'))]
-
-    print(f"Find {len(video_paths)} videos!")
-    args_list = [(vp, dataset_path) for vp in video_paths]
-
-    with multiprocessing.Pool(processes=4) as pool:
-        pool.starmap(process_video, args_list)
-
-
+    if args.workers < 1:
+        parser.error('--workers 必须大于零')
+    with multiprocessing.Pool(processes=args.workers) as pool:
+        for root in datasets(args.dataset_path):
+            for group, videos in video_groups(root).items():
+                skipped = []
+                for item in tqdm(pool.imap_unordered(
+                        functools.partial(process_video, dataset_path=root), videos),
+                        total=len(videos), desc=f'{root.name}/{group}', unit='视频'):
+                    if item:
+                        skipped.append(item)
+                if skipped:
+                    tqdm.write(f'{root.name}/{group}: 跳过 {len(skipped)} 个无法解码的视频')
+                    for item in skipped:
+                        tqdm.write(f'  跳过 {item}')
 
 

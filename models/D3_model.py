@@ -1,35 +1,87 @@
+import os
+from pathlib import Path
+
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import timm
-from matplotlib import pyplot as plt
-from diffusers import AutoencoderKL
 from transformers import CLIPVisionModel, XCLIPVisionModel, AutoModel,SiglipVisionModel
-from diffusers import DDPMScheduler, UNet2DConditionModel, AutoencoderKL
 import torchvision.models as models
 from sklearn.linear_model import LinearRegression
-Transformers = [
-    'CLIP-16',
-    'CLIP-32',
-    'XCLIP-16',
-    'XCLIP-32',
-    'DINOv3-base',
-    'OpenCLIP-B-32',
-    'SigLIP2-base',
-]
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-unet = UNet2DConditionModel.from_pretrained("Manojb/stable-diffusion-2-1-base",
-                                            subfolder="unet").to(
-    DEVICE)
-scheduler = DDPMScheduler.from_pretrained("Manojb/stable-diffusion-2-1-base", subfolder="scheduler")
-unet.eval()
+
+# 所有 --encoder 选项的权重都从本地目录加载，推理过程不访问网络。
+# 默认 <repo>/models/checkpoints，可用 D3_MODEL_ROOT 环境变量指向别处。
+CHECKPOINT_ROOT = Path(os.environ.get(
+    "D3_MODEL_ROOT",
+    Path(__file__).resolve().parents[1] / "models" / "checkpoints",
+))
+TRANSFORMERS_ENCODERS = {
+    'CLIP-16': CLIPVisionModel,
+    'CLIP-32': CLIPVisionModel,
+    'XCLIP-16': XCLIPVisionModel,
+    'XCLIP-32': XCLIPVisionModel,
+    'SigLIP-base': SiglipVisionModel,
+    'SigLIP2-base': SiglipVisionModel,
+}
+TIMM_ENCODERS = {
+    'MobileNet-v3': 'mobilenetv3_large_100',
+    'ResNet-18': 'resnet18',
+    'VGG-16': 'vgg16',
+    'EfficientNet-b4': 'efficientnet_b4',
+    'DINO-base': 'vit_base_patch16_dinov3',
+    'DINO-large': 'vit_large_patch16_dinov3',
+    'ConvNeXtV2-base': 'convnextv2_base.fcmae_ft_in22k_in1k',
+    'ConvNeXtV2-large': 'convnextv2_large.fcmae_ft_in22k_in1k',
+}
+VAE_ENCODERS = ('VAE-XL', 'VAE-v2-1')
+SD21_UNET = 'sd21-unet'  # 两个 VAE encoder 共用的 SD2.1 UNet
+
+
+def local_checkpoint(encoder_type):
+    path = CHECKPOINT_ROOT / encoder_type
+    if not path.is_dir():
+        raise FileNotFoundError(
+            f"Local weights for '{encoder_type}' not found at {path}. "
+            f"Download them with: python utils/fetch_encoders.py --only {encoder_type}"
+        )
+    return path
+
+
+def load_transformers_encoder(cls, encoder_type):
+    return cls.from_pretrained(local_checkpoint(encoder_type), local_files_only=True)
+
+
+def load_diffusers_encoder(cls_name, checkpoint, subfolder):
+    import diffusers
+    return getattr(diffusers, cls_name).from_pretrained(
+        local_checkpoint(checkpoint), subfolder=subfolder, local_files_only=True
+    )
+
+
+def load_timm_encoder(encoder_type):
+    model = timm.create_model(TIMM_ENCODERS[encoder_type], pretrained=False, num_classes=0)
+    path = local_checkpoint(encoder_type)
+    weights = sorted(path.glob('*.safetensors')) or sorted(path.glob('*.bin'))
+    if not weights:
+        raise FileNotFoundError(f"No weight file found in {path}")
+    incompatible = timm.models.load_checkpoint(model, str(weights[0]), strict=False)
+    if incompatible.missing_keys:
+        raise RuntimeError(
+            f"{weights[0].name} does not match {encoder_type}: "
+            f"missing {sorted(incompatible.missing_keys)[:5]}"
+        )
+    return model.eval()
+
+
 def visualize_kl_3d_vs_first_frame(mu, cov_type="identity"):
     """
     仅新增3D KL矩阵图，核心逻辑（帧vs第一帧）不变，保留所有原有样式/标题/颜色
     :param mu: Tensor，形状 [1, t, d]
     :param cov_type: 协方差类型（"identity"或自定义Tensor）
     """
+    from matplotlib import pyplot as plt
     # ---------------------- 1. 数据校验与预处理（完全保留原有逻辑） ----------------------
     if not isinstance(mu, torch.Tensor):
         raise TypeError(f"mu必须是PyTorch Tensor类型，当前为 {type(mu)}")
@@ -168,60 +220,20 @@ class D3_model(nn.Module):
         self.loss_type = loss_type
         self.encoder_type = encoder_type
 
-        if encoder_type == 'CLIP-16':
-            self.encoder = CLIPVisionModel.from_pretrained("openai/clip-vit-base-patch16")
-
-        elif encoder_type == 'CLIP-32':
-            self.encoder = CLIPVisionModel.from_pretrained("openai/clip-vit-base-patch32")
-
-        elif encoder_type == 'XCLIP-16':
-            self.encoder = XCLIPVisionModel.from_pretrained("microsoft/xclip-base-patch16")
-
-        elif encoder_type == 'XCLIP-32':
-            self.encoder = XCLIPVisionModel.from_pretrained("microsoft/xclip-base-patch32")
-        elif encoder_type == 'SigLIP-base':
-            self.encoder = SiglipVisionModel.from_pretrained("google/siglip-base-patch16-224")
-
-        elif encoder_type == 'MobileNet-v3':
-            mobilenetv3 = timm.create_model('mobilenetv3_large_100', pretrained=True)
-            modules = list(mobilenetv3.children())[:-1]
-            self.encoder = torch.nn.Sequential(*modules).eval()
-
-        elif encoder_type == 'VAE-XL':  # 修复关键行：指定repo_type
-            self.encoder = AutoencoderKL.from_pretrained(
-                "stabilityai/stable-diffusion-xl-base-1.0",
-                subfolder="vae",  # 指定加载vae子目录
-                repo_type="model"  # 明确repo类型
-            )
+        if encoder_type in VAE_ENCODERS:
+            self.unet = load_diffusers_encoder('UNet2DConditionModel', SD21_UNET, 'unet').to(DEVICE).eval()
+            self.encoder = load_diffusers_encoder('AutoencoderKL', encoder_type, 'vae')
             self.vae_scaling_factor = self.encoder.config.scaling_factor
             self.encoder.eval()
 
+        elif encoder_type in TRANSFORMERS_ENCODERS:
+            self.encoder = load_transformers_encoder(TRANSFORMERS_ENCODERS[encoder_type], encoder_type)
 
-        elif encoder_type == 'VAE-v2-1':  # 修复关键行：指定repo_type
-            self.encoder = AutoencoderKL.from_pretrained(
-                "Manojb/stable-diffusion-2-1-base",
-                subfolder="vae",  # 指定加载vae子目录
-                repo_type="model"  # 明确repo类型
-            )
-            self.vae_scaling_factor = self.encoder.config.scaling_factor
-            self.encoder.eval()
+        elif encoder_type in TIMM_ENCODERS:
+            self.encoder = load_timm_encoder(encoder_type)
 
-        elif encoder_type == 'ConvNeXtV2-base':
-            # 加载预训练ConvNeXt-V2-base（22k数据集预训练，泛化性强）
-            self.encoder = timm.create_model(
-                'convnextv2_base.fcmae_ft_in22k_in1k',
-                pretrained=True,
-                num_classes=0  # 设为0，去除分类头，仅保留特征提取
-            ).eval()
-        elif encoder_type == 'ConvNeXtV2-large':
-            self.encoder = timm.create_model(
-                'convnextv2_large.fcmae_ft_in22k_in1k',
-                pretrained=True,
-                num_classes=0
-            ).eval()
-        elif encoder_type == 'SigLIP2-base':
-            self.encoder = SiglipVisionModel.from_pretrained("google/siglip2-base-patch16-224")
-            #self.encoder.eval()
+        else:
+            raise ValueError(f"Unknown encoder: {encoder_type}")
 
     def forward(self, x):
         b, t, _, h, w = x.shape
@@ -266,7 +278,7 @@ class D3_model(nn.Module):
                                                                                      0] == batch_size else encoder_hidden_states
 
                     # 逐样本传入 unet 计算
-                    single_result = unet(single_output, single_t, single_enc_hidden).sample
+                    single_result = self.unet(single_output, single_t, single_enc_hidden).sample
 
                     # 将单样本结果添加到列表
                     outputs_list.append(single_result)
@@ -275,7 +287,7 @@ class D3_model(nn.Module):
                 outputs = torch.cat(outputs_list, dim=0)
 
 
-        elif self.encoder_type in Transformers:
+        elif self.encoder_type in TRANSFORMERS_ENCODERS:
             outputs = self.encoder(images, output_hidden_states=True)
             outputs = outputs.pooler_output
 
@@ -298,7 +310,6 @@ class D3_model(nn.Module):
         # ---------------------- 批量计算相邻时序步的高斯KL散度 ----------------------
         mu = outputs  # [b, t, d] → 均值向量
 
-        torch.save(mu.cpu(), "D:\D3\latent2.pt")
         mu_test = outputs
         #visualize_kl_3d_vs_first_frame(mu_test)
         var = torch.var(outputs, dim=2, keepdim=True).expand_as(mu) + 1e-6  # [b, t, d] → 方差（加eps避免为0）
